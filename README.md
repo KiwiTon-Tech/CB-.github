@@ -10,44 +10,43 @@ This repository contains shared CI/CD workflows, documentation, and templates fo
 
 Cigar Butler is a microservices-based platform for cigar enthusiasts to track, review, and explore their cigar experiences. The platform is decomposed into focused services, each with a single responsibility.
 
+> **Current state (being migrated):** `CB-Gateway` is today a single **Cloudflare Worker** on **MySQL**. The target below — focused services on **cPanel** backed by **PostgreSQL** — is the architecture this repo documents. See [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) §9 for the migration plan and [`docs/SPRINT_PLAN.md`](./docs/SPRINT_PLAN.md) for execution.
+
 ### Architecture Diagram
 
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                           CLIENT APPLICATIONS                                │
-├─────────────────────┬─────────────────────┬─────────────────────────────────┤
-│  CB-Frontend        │  CB-Mobile          │  Public Web                     │
-│  (Next.js 15)       │  (React Native)     │  (Marketing Site)               │
-│  Port: 3000         │  iOS/Android        │  Cloudflare Pages               │
-└──────────┬──────────┴──────────┬──────────┴─────────────┬───────────────────┘
-           │                     │                        │
-           │   HTTPS: api.cigarbutler.com                 │
-           │                     │                        │
-           └─────────────────────┼────────────────────────┘
-                                 ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                         CB-Gateway (API Gateway)                             │
-│  • JWT Verification        • Rate Limiting        • CORS                    │
-│  • Request Routing         • GraphQL Stitching    • Health Aggregation      │
-│  • Service Discovery       • Logging & Tracing    • Error Handling          │
-└─────┬──────────┬──────────┬──────────┬──────────┬──────────┬───────────────┘
-      │          │          │          │          │          │
-      ▼          ▼          ▼          ▼          ▼          ▼
-┌──────────┐┌──────────┐┌──────────┐┌──────────┐┌──────────┐┌──────────────┐
-│  Auth    ││ Catalog  ││ Humidor  ││ Review   ││   OCR    ││  Scraper     │
-│ Service  ││ Service  ││ Service  ││ Service  ││ Service  ││  Service     │
-│          ││          ││          ││          ││          ││  (Python)    │
-└────┬─────┘└────┬─────┘└────┬─────┘└────┬─────┘└────┬─────┘└──────┬───────┘
-     │           │           │           │           │             │
-     └───────────┴───────────┴───────────┴───────────┴─────────────┘
-                                 ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                         DATA & INFRASTRUCTURE                                │
-├─────────────────────┬─────────────────────┬─────────────────────────────────┤
-│  CB-DB              │  CB-Contracts       │  Cloudflare KV/R2               │
-│  (MySQL)            │  (Shared Types)     │  (Cache & Storage)              │
-│  Via SSH Tunnel     │  npm Package        │  Rate Limiting                  │
-└─────────────────────┴─────────────────────┴─────────────────────────────────┘
+┌─────────────────────────────────────────────┐   ┌─────────────────────────────┐
+│             CLIENT APPLICATIONS              │   │      CB-Mobile (future)     │
+│  CB-Frontend (Next.js 15, Cloudflare Pages)  │   │      OCR app (native)       │
+└───────────────────────┬──────────────────────┘   └─────────────┬───────────────┘
+                        │      HTTPS: api.cigarbutler.com         │
+                        └────────────────────┬────────────────────┘
+                                             ▼
+╔══════════════════════════════════ cPanel / WHM host ══════════════════════════════════╗
+║  Apache reverse-proxy  →  127.0.0.1:5001                                              ║
+║  ┌─────────────────────────────────────────────────────────────────────────────┐    ║
+║  │                       CB-Gateway (API Gateway, :5001)                         │    ║
+║  │  • JWT Verification   • Rate Limiting   • CORS   • GraphQL Stitching          │    ║
+║  │  • Request Routing    • Health Aggregation   • Logging & Tracing              │    ║
+║  └─────┬──────────┬──────────┬──────────┬──────────┬─────────────────────────────┘    ║
+║        │ :5010    │ :5020    │ :5030    │ :5040    │ :5050   (internal, localhost)    ║
+║        ▼          ▼          ▼          ▼          ▼                                  ║
+║  ┌──────────┐┌──────────┐┌──────────┐┌──────────┐┌──────────┐                        ║
+║  │  Auth    ││ Catalog  ││ Humidor  ││ Review   ││   OCR    │                        ║
+║  │ Service  ││ Service  ││ Service  ││ Service  ││ Service  │                        ║
+║  └────┬─────┘└────┬─────┘└────┬─────┘└────┬─────┘└────┬─────┘                        ║
+║       └───────────┴─────┬─────┴───────────┴───────────┘                              ║
+║                         ▼                                                            ║
+║          ┌─────────────────────────────┐   ┌──────────────────────────┐             ║
+║          │ PgBouncer :6432 → PostgreSQL│ ◄─│ CB-Website_Scrapper       │             ║
+║          │ schemas: auth · cigars ·    │   │ (Python, cPanel cron)     │             ║
+║          │ humidors · reviews ·        │   └──────────────────────────┘             ║
+║          │ ocr_cache                   │                                             ║
+║          └─────────────────────────────┘                                             ║
+║                         │                                                            ║
+║                         ▼                                                            ║
+║                    Redis :6379  (cache · rate-limit · queues)                        ║
+╚════════════════════════════════════════════════════════════════════════════════════╝
 ```
 
 ---
@@ -67,10 +66,10 @@ Cigar Butler is a microservices-based platform for cigar enthusiasts to track, r
 
 ### **Backend Microservices**
 
-All backend services are built with **Node.js 20**, **Hono**, and **TypeScript**. They deploy to **Cloudflare Workers** for global edge performance.
+All backend services are built with **Node.js 20**, **Hono**, and **TypeScript**. They run under **PM2 on the WHM/cPanel host**; only `CB-Gateway` is exposed publicly (via Apache reverse-proxy), and all other services bind to `127.0.0.1`.
 
 #### **CB-Gateway** (API Gateway)
-- **Port/Worker:** Public-facing (api.cigarbutler.com)
+- **Port:** 5001 — public via Apache reverse-proxy (api.cigarbutler.com)
 - **Purpose:** Single entry point for all client requests
 - **Responsibilities:**
   - JWT verification and authentication
@@ -104,7 +103,7 @@ All backend services are built with **Node.js 20**, **Hono**, and **TypeScript**
   - Brand, manufacturer, country management
   - Reference data (shapes, strengths, colors, flavors)
   - Cache management for search results
-- **Database Schema:** `cigars` (cigars, brands, manufacturers, countries, wrappers, sizes, strengths, cigar_color, cigar_shape, cigar_flavor, cigar_countries)
+- **Database Schema:** `cigars` (cigars, brands, manufacturers, countries, wrappers, shapes, strengths, flavors, cigar_flavors)
 - **Data:** 8,717+ cigars from scrapers
 - **Called By:** CB-Gateway, CB-Humidor-Service, CB-Review-Service
 - **Calls:** None
@@ -153,11 +152,11 @@ All backend services are built with **Node.js 20**, **Hono**, and **TypeScript**
   - Scrape Cigar Aficionado ratings
   - Scrape Neptune Cigars catalog
   - Extract cigar details, images, ratings
-  - Write data to MySQL
+  - Write data to PostgreSQL (`cigars` schema)
   - Trigger cache invalidation
 - **Database Schema:** Writes to `cigars` schema
-- **Deployment:** Standalone cron job (not a microservice)
-- **Called By:** Manual trigger or cron
+- **Deployment:** cPanel cron job (not a long-running microservice)
+- **Called By:** cPanel cron (nightly) or manual trigger
 - **Calls:** CB-Catalog-Service (internal API to invalidate cache)
 
 ---
@@ -165,21 +164,20 @@ All backend services are built with **Node.js 20**, **Hono**, and **TypeScript**
 ### **Shared Libraries & Infrastructure**
 
 #### **CB-DB** (Database)
-- **Technology:** MySQL 8.0+, Prisma
+- **Technology:** PostgreSQL 16+, Prisma (multi-schema)
 - **Purpose:** Single source of truth for database schema
 - **Contents:**
-  - Schema definitions (SQL files)
   - Prisma schema (multi-schema)
-  - Migration scripts
+  - Migration scripts (`prisma migrate`)
   - Seed data
-  - Connection utilities (SSH tunnel)
+  - Catalog import scripts
 - **Schemas:**
   - `auth` → CB-Auth-Service
   - `cigars` → CB-Catalog-Service
   - `humidors` → CB-Humidor-Service
   - `reviews` → CB-Review-Service
   - `ocr_cache` → CB-OCR-Service
-- **Access:** Via SSH tunnel (51.81.155.222:8049)
+- **Access:** Via PgBouncer (`127.0.0.1:6432`, transaction mode) on the cPanel host
 
 #### **CB-Contracts** (Shared Types)
 - **Technology:** TypeScript, Zod
@@ -269,15 +267,15 @@ All backend services are built with **Node.js 20**, **Hono**, and **TypeScript**
    - Selenium + BeautifulSoup
    - Extract ratings, details, images
    ↓
-3. Scraper writes directly to MySQL
+3. Scraper writes directly to PostgreSQL
    INSERT INTO cigars.cigars ...
    ↓
 4. Scraper calls CB-Catalog-Service to invalidate cache
    POST https://internal/catalog/cache/invalidate
    Headers: X-Internal-JWT: <scraper-token>
    ↓
-5. CB-Catalog-Service clears Cloudflare KV cache
-   DELETE cache:cigars:*
+5. CB-Catalog-Service clears Redis cache
+   DEL cache:cigars:*
 ```
 
 ---
@@ -301,10 +299,10 @@ All backend services are built with **Node.js 20**, **Hono**, and **TypeScript**
 - **Secret:** `INTERNAL_JWT_SECRET` (rotated quarterly)
 
 ### **Database Access**
-- Each service has its own MySQL role
+- Each service has its own PostgreSQL role
 - Role has privileges only on its own schema
 - Prevents accidental cross-service writes
-- Connection via SSH tunnel (encrypted)
+- Connection via PgBouncer on localhost (`127.0.0.1:6432`)
 
 ---
 
@@ -313,7 +311,7 @@ All backend services are built with **Node.js 20**, **Hono**, and **TypeScript**
 | Data Domain | Owner Service | Schema | Tables |
 |-------------|---------------|--------|--------|
 | **Users & Auth** | CB-Auth-Service | `auth` | users, sessions, oauth_tokens, password_resets, user_profiles, user_preferences |
-| **Cigar Catalog** | CB-Catalog-Service | `cigars` | cigars, brands, manufacturers, countries, wrappers, sizes, strengths, cigar_color, cigar_shape, cigar_flavor, cigar_countries |
+| **Cigar Catalog** | CB-Catalog-Service | `cigars` | cigars, brands, manufacturers, countries, wrappers, shapes, strengths, flavors, cigar_flavors |
 | **Collections** | CB-Humidor-Service | `humidors` | humidors, humidor_cigars, purchases, smoking_history |
 | **Reviews & Social** | CB-Review-Service | `reviews` | reviews, ratings, comments, follows, favorites |
 | **Image Recognition** | CB-OCR-Service | `ocr_cache` | ocr_results, image_metadata |
@@ -324,32 +322,34 @@ All backend services are built with **Node.js 20**, **Hono**, and **TypeScript**
 
 ## 🚀 Deployment Strategy
 
-### **Frontends**
+### **Frontend**
 - **Platform:** Cloudflare Pages
 - **Trigger:** Push to `main` branch
 - **Build:** Automatic via Cloudflare
-- **Domains:**
-  - `cigarbutler.com` → CB-Frontend (public)
-  - `app.cigarbutler.com` → CB-Frontend (dashboard)
+- **Domain:** `cigarbutler.com` → CB-Frontend
+- **Backend URL:** `NEXT_PUBLIC_API_URL=https://api.cigarbutler.com`
 
 ### **Backend Services**
-- **Platform:** Cloudflare Workers
-- **Deployment:** Wrangler CLI via GitHub Actions
-- **Environments:** staging, production
-- **Secrets:** Cloudflare Secrets (never in git)
-- **Scaling:** Automatic (global edge)
+- **Platform:** WHM/cPanel (Node 20 + PM2)
+- **Deployment:** Pulled by cPanel via `CB-Deploy-Bot` GitHub App (`git pull` + `pm2 reload`)
+- **Ingress:** Apache reverse-proxies `api.cigarbutler.com` → `127.0.0.1:5001`; other ports firewalled to localhost
+- **Secrets:** `/home/<cpaneluser>/env/<service>.env` (mode 600, never in git)
 
 ### **Database**
-- **Platform:** MySQL 8.0+ (remote server)
-- **Access:** SSH tunnel
-- **Migrations:** Manual via `CB-DB` repository
-- **Backups:** Daily dumps + weekly R2 backups
+- **Platform:** PostgreSQL 16+ on the cPanel host
+- **Pooling:** PgBouncer (`127.0.0.1:6432`, transaction mode)
+- **Migrations:** Manual via `CB-DB` repository (`prisma migrate deploy`)
+- **Backups:** Daily dumps + weekly off-box backups (R2/S3)
+
+### **Cache / Queues**
+- **Platform:** Redis (`127.0.0.1:6379`) on the cPanel host
+- **Uses:** Catalog cache (`cache:cigars:*`), rate limiting (`rl:*`), async queues
 
 ### **Scraper**
-- **Platform:** Standalone server (cron job)
-- **Schedule:** Daily or on-demand
+- **Platform:** cPanel cron job
+- **Schedule:** Nightly or on-demand
 - **Language:** Python 3.7+
-- **Deployment:** Manual or via cron
+- **Deployment:** Pulled with the other repos; invoked by cron
 
 ---
 
@@ -359,7 +359,7 @@ All backend services are built with **Node.js 20**, **Hono**, and **TypeScript**
 
 1. **Clone the service repository**
    ```bash
-   git clone https://github.com/cigar-butler/CB-Auth-Service.git
+   git clone https://github.com/Zanderesque/CB-Auth-Service.git
    cd CB-Auth-Service
    ```
 
@@ -456,8 +456,8 @@ All backend services are built with **Node.js 20**, **Hono**, and **TypeScript**
 ### **Logging**
 - **Format:** Structured JSON (Pino)
 - **Fields:** timestamp, level, service, request_id, message, metadata
-- **Destination:** Cloudflare Workers logs
-- **Aggregation:** Cloudflare Analytics dashboard
+- **Destination:** stdout → PM2 log files (rotated)
+- **Aggregation:** Optional shipping to a log aggregator (Better Stack/Loki) later
 
 ### **Tracing**
 - **Request ID:** `x-request-id` header
@@ -478,11 +478,12 @@ All backend services are built with **Node.js 20**, **Hono**, and **TypeScript**
 | **Frontend** | Next.js 15, React 19, TypeScript, Tailwind CSS 4 |
 | **Mobile** | React Native, Expo |
 | **Backend** | Node.js 20, Hono, TypeScript |
-| **Database** | PostgreSQL 16+ (Neon Serverless), Prisma |
-| **Cache** | Cloudflare KV |
-| **Storage** | Cloudflare R2 |
-| **Deployment** | Cloudflare Workers, Cloudflare Pages |
-| **CI/CD** | GitHub Actions |
+| **Database** | PostgreSQL 16+, Prisma, PgBouncer |
+| **Cache / Queues** | Redis |
+| **Storage** | Cloudflare R2 (or cPanel disk) |
+| **Deployment** | cPanel + PM2 (backend), Cloudflare Pages (frontend) |
+| **Process Manager** | PM2 |
+| **CI/CD** | GitHub Actions (lint + test + build) |
 | **Validation** | Zod |
 | **Testing** | Jest, React Testing Library |
 | **Scraping** | Python, Selenium, BeautifulSoup |
