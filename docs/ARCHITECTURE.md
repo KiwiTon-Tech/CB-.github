@@ -1,10 +1,10 @@
-# KiwiTon Platform Architecture
+# Cigar Butler Platform Architecture
 
 **Status:** In Progress (v1.0)
-**Last updated:** 2026-05-25
-**Owners:** KiwiTon Tech
+**Last updated:** 2026-06-08
+**Owner:** Zander Bolyanatz
 
-This document is the single source of truth for how the KiwiTon platform is structured: frontends, backend microservices, data, deployment, and the migration path from the current monolith.
+This document is the single source of truth for how the Cigar Butler platform is structured: the frontend, backend microservices, data layer, deployment, and the migration path from the current state (a single Cloudflare Worker on MySQL) to the target architecture (focused services on cPanel backed by PostgreSQL).
 
 ---
 
@@ -12,127 +12,124 @@ This document is the single source of truth for how the KiwiTon platform is stru
 
 ### Goals
 
-- Cleanly separate the **public marketing site**, the **authenticated user dashboard**, and an **internal admin dashboard**.
-- Decompose the current `Analytic-API` monolith into focused **microservices** with single responsibilities.
+- Let cigar enthusiasts **create accounts**, **track their humidors and cigars**, **save preferences**, **review and rate** cigars, and **identify cigars from photos** (OCR).
+- Decompose the current `CB-Gateway` monolith into focused **microservices** with single responsibilities (auth, catalog, humidor, review, OCR).
 - Centralize cross-cutting concerns (auth, rate limiting, CORS, observability) in a single **API gateway**.
-- Standardize on **PostgreSQL + Prisma** for persistence, **Redis** for cache and queues, and **Node.js + Hono** for services.
-- Keep deployment simple: **frontends on Cloudflare Pages**, **backends on WHM/cPanel** (CloudLinux + Node + PM2).
-- Eliminate duplication (multiple ORMs, multiple server entrypoints, duplicate user/session schemas).
+- Standardize on **PostgreSQL + Prisma** for persistence, **Redis** for cache/rate-limiting/queues, and **Node.js + Hono** for services.
+- Keep deployment pragmatic: **frontend on Cloudflare Pages**, **API + microservices + PostgreSQL on WHM/cPanel** (Node + PM2 + PgBouncer).
+- Migrate the existing **8,717-cigar catalog** from MySQL to PostgreSQL without data loss.
 
 ### Non-Goals
 
-- No MySQL, no SQLite, no Cloudflare D1.
-- No Kubernetes / no container orchestration in v1. PM2 on a single host is sufficient.
-- No GraphQL federation. The gateway exposes one stitched GraphQL schema; internal calls are REST + zod.
-- No multi-region active-active. Single Postgres primary on the WHM box.
+- No Kubernetes / container orchestration in v1. PM2 on a single cPanel host is sufficient.
+- No GraphQL federation. The gateway exposes one stitched GraphQL schema (plus REST); internal calls are REST + zod over localhost.
+- No multi-region active-active. A single PostgreSQL primary on the cPanel box.
+- No MySQL in the target state — MySQL is the **legacy** database being migrated away from.
 
 ---
 
 ## 2. High-Level Topology
 
 ```
-                        ┌──────────────────────┐         ┌─────────────────────┐         ┌────────────────────┐
-   public visitors ───► │  web-public          │         │  web-dashboard      │         │  web-admin         │
-                        │  (Cloudflare Pages)  │         │  (Cloudflare Pages) │         │  (Cloudflare Pages)│
-                        └──────────┬───────────┘         └──────────┬──────────┘         └──────────┬─────────┘
-                                   │                                │                               │
-                                   │   HTTPS (api.kiwiton-tech.com)                                 │
-                                   ▼                                ▼                               ▼
-                        ┌─────────────────────────────────────────────────────────────────────────────────┐
-                        │                          gateway-svc  (port 5001)                              │
-                        │   JWT verify · CORS · rate-limit · request-id · GraphQL stitching · /health     │
-                        └─────┬───────────┬────────────┬────────────┬────────────┬────────────────────────┘
-                              │           │            │            │            │
-                              ▼           ▼            ▼            ▼            ▼
-                       ┌───────────┐┌───────────┐┌───────────┐┌───────────┐┌───────────┐
-                       │ auth-svc  ││ analytics ││ email-svc ││ reports-  ││ alerts-   │
-                       │  :5010    ││  -svc     ││  :5030    ││ svc       ││ svc       │
-                       │           ││  :5020    ││           ││  :5040    ││  :5050    │
-                       └─────┬─────┘└─────┬─────┘└─────┬─────┘└─────┬─────┘└─────┬─────┘
-                             │            │            │            │            │
-                             └────────────┴────┬───────┴────────────┴────────────┘
-                                               ▼
-                                ┌─────────────────────────────────┐
-                                │  PgBouncer :6432  →  Postgres   │
-                                │  one DB, schemas:               │
-                                │  auth · analytics · email ·     │
-                                │  reports · alerts               │
-                                └─────────────────────────────────┘
-                                               │
-                                               ▼
-                                       Redis :6379
-                                  (cache · BullMQ queues)
-
-                                External: GA4 API · SMTP · SMS-via-email gateways
+                 ┌──────────────────────┐                  ┌──────────────────────┐
+  public ──────► │  CB-Frontend         │                  │  CB-Mobile (future)  │
+  visitors       │  (Cloudflare Pages)  │                  │  OCR app (native)    │
+                 └──────────┬───────────┘                  └──────────┬───────────┘
+                            │                                         │
+                            │      HTTPS (api.cigarbutler.com)        │
+                            ▼                                         ▼
+                 ┌─────────────────────────────────────────────────────────────────┐
+                 │                     CB-Gateway  (port 5001)                       │
+                 │  JWT verify · CORS · rate-limit · request-id · GraphQL · /health  │
+                 └─────┬──────────┬──────────┬──────────┬──────────┬────────────────┘
+                       │          │          │          │          │
+                       ▼          ▼          ▼          ▼          ▼
+                 ┌──────────┐┌──────────┐┌──────────┐┌──────────┐┌──────────┐
+                 │ auth-svc ││ catalog- ││ humidor- ││ review-  ││ ocr-svc  │
+                 │  :5010   ││ svc :5020││ svc :5030││ svc :5040││  :5050   │
+                 └────┬─────┘└────┬─────┘└────┬─────┘└────┬─────┘└────┬─────┘
+                      │           │           │           │           │
+                      └───────────┴─────┬─────┴───────────┴───────────┘
+                                        ▼
+                        ┌─────────────────────────────────┐         ┌──────────────────────┐
+                        │  PgBouncer :6432  →  Postgres   │ ◄────── │ CB-Website_Scrapper  │
+                        │  one DB, schemas:               │  writes │ (Python, cron)       │
+                        │  auth · cigars · humidors ·     │         └──────────────────────┘
+                        │  reviews · ocr_cache            │
+                        └─────────────────────────────────┘
+                                        │
+                                        ▼
+                                   Redis :6379
+                              (cache · rate-limit · queues)
 ```
 
-**Only `gateway-svc` is exposed publicly.** All other services bind to `127.0.0.1` and are firewalled to localhost. Apache/LiteSpeed in cPanel reverse-proxies `api.kiwiton-tech.com` → `127.0.0.1:5001`.
+**Only `CB-Gateway` is exposed publicly.** All other services bind to `127.0.0.1` and are firewalled to localhost. Apache/LiteSpeed in cPanel reverse-proxies `api.cigarbutler.com` → `127.0.0.1:5001`. The **frontend** is served from Cloudflare Pages and only knows the gateway URL.
+
+> **Current state (being migrated):** today `CB-Gateway` is a single **Cloudflare Worker** (`cigar-butler-api.alex-bolyanatz.workers.dev`) talking to **MySQL** over an SSH tunnel. See §9 for the migration to cPanel + PostgreSQL.
 
 ---
 
 ## 3. Repository Layout (Polyrepo)
 
-The platform is a **polyrepo** under the [`KiwiTon-Tech`](https://github.com/KiwiTon-Tech) GitHub org. Each app, service, and shared library is its own repo. There is no monorepo, no pnpm workspace.
+The platform is a **polyrepo** currently under the personal account [`github.com/Zanderesque`](https://github.com/Zanderesque). It may move to a dedicated `Cigar-Butler` GitHub org later; when that happens, only remote URLs change.
 
-### Service Catalog
+### Repository Catalog
 
-| Repo | Kind | Deployed to | Port |
-|---|---|---|---|
-| [`KTT-.github`](https://github.com/KiwiTon-Tech/KTT-.github) | org template | n/a (public) | — |
-| [`KTT-Public-Web`](https://github.com/KiwiTon-Tech/KTT-Public-Web) | Next.js app | Cloudflare Pages | — |
-| [`KTT-Dashboard-Web`](https://github.com/KiwiTon-Tech/KTT-Dashboard-Web) | Next.js app | Cloudflare Pages | — |
-| [`KTT-Admin-Web`](https://github.com/KiwiTon-Tech/KTT-Admin-Web) | Next.js app | Cloudflare Pages | — |
-| [`KTT-Gateway`](https://github.com/KiwiTon-Tech/KTT-Gateway) | Node service | WHM/cPanel | 5001 (public via Apache) |
-| [`KTT-Auth-Service`](https://github.com/KiwiTon-Tech/KTT-Auth-Service) | Node service | WHM/cPanel | 5010 (internal) |
-| [`KTT-Analytics-Service`](https://github.com/KiwiTon-Tech/KTT-Analytics-Service) | Node service | WHM/cPanel | 5020 (internal) |
-| [`KTT-Email-Service`](https://github.com/KiwiTon-Tech/KTT-Email-Service) | Node service | WHM/cPanel | 5030 (internal) |
-| [`KTT-Reports-Service`](https://github.com/KiwiTon-Tech/KTT-Reports-Service) | Node service | WHM/cPanel | 5040 (internal) |
-| [`KTT-Alerts-Service`](https://github.com/KiwiTon-Tech/KTT-Alerts-Service) | Node service | WHM/cPanel | 5050 (internal) |
-| [`KTT-DB-Migrations`](https://github.com/KiwiTon-Tech/KTT-DB-Migrations) | shared | run from CI | — |
-| [`KTT-Contracts`](https://github.com/KiwiTon-Tech/KTT-Contracts) | shared lib | published to GH Packages | — |
+| Repo | Kind | Deployed to | Port | Status |
+|---|---|---|---|---|
+| [`CB-.github`](https://github.com/Zanderesque/CB-.github) | org template + docs | n/a (public) | — | ✅ Exists |
+| [`CB-Frontend`](https://github.com/Zanderesque/CB-Frontend) | Next.js 15 app | Cloudflare Pages | — | ✅ Exists |
+| [`CB-Gateway`](https://github.com/Zanderesque/CB-Gateway) | Node service | cPanel (currently CF Workers) | 5001 (public via Apache) | ✅ Exists (re-homing) |
+| `CB-Auth-Service` | Node service | cPanel | 5010 (internal) | 🔲 Planned |
+| `CB-Catalog-Service` | Node service | cPanel | 5020 (internal) | 🔲 Planned |
+| `CB-Humidor-Service` | Node service | cPanel | 5030 (internal) | 🔲 Planned |
+| `CB-Review-Service` | Node service | cPanel | 5040 (internal) | 🔲 Planned |
+| `CB-OCR-Service` | Node service | cPanel | 5050 (internal) | 🔲 Planned |
+| [`CB-Website_Scrapper`](https://github.com/Zanderesque/CB-Website_Scrapper) | Python batch job | cPanel (cron) | — | ✅ Exists |
+| [`CB-Mobile`](https://github.com/Zanderesque/CB-Mobile) | OCR app | App stores (future) | — | 🔲 Planned |
+| [`CB-DB`](https://github.com/Zanderesque/CB-DB) | shared (Prisma schema + migrations) | run from CI | — | ✅ Exists |
+| `CB-Contracts` | shared lib (types/zod/JWT) | published to GH Packages | — | 🔲 Planned |
 
 ### Per-repo Layout (typical Node service)
 
 ```
-KTT-<Service>/
+CB-<Service>/
 ├─ src/
-│  ├─ index.ts            # Hono app entrypoint
+│  ├─ index.js            # Hono app entrypoint
 │  ├─ routes/             # HTTP route handlers
 │  ├─ lib/                # internal helpers
-│  └─ env.ts              # zod-validated env loader
+│  └─ env.js              # zod-validated env loader
 ├─ test/
-├─ .github/workflows/ci.yml   # consumes KTT-.github/node-cpanel.yml
-├─ Dockerfile             # optional (for local dev only)
+├─ .github/workflows/ci.yml   # consumes CB-.github/node-cpanel.yml
 ├─ package.json
-├─ tsconfig.json
 └─ README.md              # service-specific setup
 ```
 
 ### Cross-Repo Rules
 
-- **Apps** (`KTT-*-Web`) talk only to `KTT-Gateway`. They never call internal services directly.
-- **Services** never import each other's source. Cross-service calls go over HTTP using clients generated from `KTT-Contracts`.
-- **`KTT-DB-Migrations`** is the only repo that owns the Prisma schema and migration files. CI runs `prisma migrate deploy` from this repo before any service that depends on a new schema version is deployed.
-- **`KTT-Contracts`** is published as `@kiwiton-tech/contracts` to GitHub Packages and consumed by every other repo. It contains zod schemas, GraphQL SDL fragments, JWT helpers, error classes, and TypeScript types — nothing runtime-heavy.
-- **No circular dependencies.** `KTT-Contracts` depends on nothing in the org. Services depend only on `KTT-Contracts`. Apps depend only on `KTT-Contracts`.
-- **Versioning** — `KTT-Contracts` follows semver. Breaking changes require a major bump and a coordinated rollout.
+- **Apps** (`CB-Frontend`, `CB-Mobile`) talk only to `CB-Gateway`. They never call internal services or the database directly.
+- **Services** never import each other's source. Cross-service calls go over HTTP using clients/types from `CB-Contracts`.
+- **`CB-DB`** is the only repo that owns the Prisma schema and migration files. CI runs `prisma migrate deploy` from this repo before any service depending on a new schema version is deployed.
+- **`CB-Contracts`** is published as `@cigar-butler/contracts` and consumed by every other repo. It contains zod schemas, GraphQL SDL fragments, JWT helpers, error classes, and TypeScript types — nothing runtime-heavy.
+- **No circular dependencies.** `CB-Contracts` depends on nothing in the project. Services depend only on `CB-Contracts`. Apps depend only on `CB-Contracts`.
+- **Versioning** — `CB-Contracts` follows semver. Breaking changes require a major bump and a coordinated rollout.
 
 ---
 
-## 4. Frontends (Cloudflare Pages)
+## 4. Frontend & App Clients
 
-| App | URL | Purpose | Stack |
+| Client | URL | Purpose | Stack |
 |---|---|---|---|
-| `web-public` | `kiwiton-tech.com` | Marketing, contact form, public content | Next.js 15, Tailwind v4, daisyUI, OpenNext |
-| `web-dashboard` | `dashboard.kiwiton-tech.com` | Authenticated user analytics dashboard | Next.js 15, NextAuth, React Query, Chart.js, Tailwind v4 |
-| `web-admin` | `admin.kiwiton-tech.com` | KiwiTon staff: tenant mgmt, contact review, alert config, API keys | Next.js 15, NextAuth (admin role only) |
+| `CB-Frontend` | `cigarbutler.com` | Public site + authenticated dashboard (browse catalog, humidors, reviews, OCR scanner) | Next.js 15, React 19, TypeScript, Tailwind v4, GraphQL |
+| `CB-Mobile` *(future)* | iOS / Android | Dedicated **OCR app** to photograph a cigar, identify it, and look it up against the catalog | TBD (see Open Questions) |
 
 ### Frontend Conventions
 
-- All three deploy to **Cloudflare Pages** via `@cloudflare/next-on-pages` or `@opennextjs/cloudflare`.
-- All three import the typed `@kiwiton/sdk` for backend calls — no raw `fetch` to the gateway.
-- `web-dashboard` and `web-admin` use **NextAuth Credentials provider** that POSTs to `auth-svc` via the gateway. JWTs returned are stored in HTTP-only cookies.
-- Public env (`NEXT_PUBLIC_API_URL=https://api.kiwiton-tech.com`) is the only backend URL the frontends know.
+- `CB-Frontend` deploys to **Cloudflare Pages** and builds on push to `main`.
+- The frontend uses the typed `@cigar-butler/contracts` client for backend calls — no raw `fetch` scattered across components.
+- Authentication uses JWTs issued by `auth-svc` (via the gateway), stored in HTTP-only secure cookies.
+- The only backend URL the frontend knows is `NEXT_PUBLIC_API_URL=https://api.cigarbutler.com`.
+- `CB-Mobile` will authenticate the same way and call the same gateway endpoints; it does **not** connect to PostgreSQL directly — OCR results and catalog lookups go through `CB-Gateway` → `ocr-svc`/`catalog-svc`.
 
 ---
 
@@ -142,150 +139,121 @@ All services share the same baseline stack so they are interchangeable to operat
 
 - **Runtime:** Node.js 20 LTS, ESM.
 - **HTTP framework:** Hono (`@hono/node-server`).
-- **Validation:** Zod (schemas live in `KTT-Contracts`).
-- **ORM:** Prisma client generated from `KTT-DB-Migrations`.
+- **Validation:** Zod (schemas live in `CB-Contracts`).
+- **ORM:** Prisma client generated from `CB-DB`.
 - **Logging:** Pino → stdout (JSON), PM2 rotates files.
-- **Config:** `dotenv`, `.env` loaded from outside the repo (`/home/<cpaneluser>/env/<service>.env`).
+- **Config:** `.env` loaded from outside the repo (`/home/<cpaneluser>/env/<service>.env`, mode 600).
 - **Health:** every service exposes `GET /health` returning `{status, checks: {...}}`.
+- **Comms:** internal calls are **REST-over-HTTPS on localhost** with a short-lived internal JWT. (Cloudflare Service Bindings are not used because the API runs on cPanel, not Workers.)
 
-### 5.1 `gateway-svc` — Public API Gateway (port 5001)
+### 5.1 `CB-Gateway` — Public API Gateway (port 5001)
 
-**Status:** ✅ Scaffolded
+**Status:** ✅ Exists (currently a Cloudflare Worker; re-homing to cPanel)
 
-- **Only** service exposed to the internet (`api.kiwiton-tech.com`).
+- **Only** service exposed to the internet (`api.cigarbutler.com`).
 - Responsibilities:
-  - Terminate JWTs (verify end-user RS256 JWTs against `auth-svc`'s JWKS endpoint).
-  - CORS for the three frontend origins only.
-  - Per-IP and per-user **rate limiting** via Redis (fixed-window implementation).
-  - Request ID injection, client IP detection, and structured access logs.
-  - Thin REST proxies to downstream services (`/contact` → `email-svc`, `/auth/*` → `auth-svc`, etc.).
+  - Terminate end-user JWTs (verify RS256 JWTs against `auth-svc`).
+  - CORS for the frontend origin(s) only.
+  - Per-IP and per-user **rate limiting** via Redis.
+  - Request-ID injection, client IP detection, structured access logs.
+  - REST proxies + **GraphQL stitching** in front of the downstream services.
   - Aggregated `/health` polling each downstream service.
 - Mints short-lived **internal JWTs** (HS256, 60s TTL) when proxying to internal services.
-- **Does NOT** talk to Postgres, GA4, or SMTP directly.
-- Implementation: Hono + service registry + proxy middleware + rate limiting.
+- **Does NOT** talk to PostgreSQL directly.
 
-### 5.2 `auth-svc` — Authentication & Identity (port 5010, internal)
+### 5.2 `CB-Auth-Service` — Authentication & Identity (port 5010, internal)
 
-- Owns Postgres schema **`auth`**: `users`, `sessions`, `oauth_tokens`, `password_resets`.
+**Status:** 🔲 Planned — biggest correctness priority
+
+- Owns PostgreSQL schema **`auth`**: `users`, `sessions`, `oauth_tokens`, `password_resets`, `user_profiles`, `user_preferences`.
+- Handles account creation, login, JWT issuance/refresh, password reset, and **user preferences** (favorite strengths, wrappers, price range, notification settings).
 - Endpoints:
-  - `POST /login`, `POST /register`, `POST /refresh`, `POST /logout`
+  - `POST /register`, `POST /login`, `POST /refresh`, `POST /logout`
   - `POST /password/reset/request`, `POST /password/reset/confirm`
-  - `GET  /oauth/google`, `GET /oauth/google/callback`
-  - `GET  /me`
-  - `GET  /internal/verify` — gateway uses this to validate JWTs against the revocation list
-  - `GET  /internal/users/:id` — service-to-service user lookup
-- Migrates the existing `@/Users/zanderbolyanatz/Documents/KTT/Kiwiton User Dashboard/prisma/schema.prisma` `User` / `Session` / `UserPreference` models here.
-- The duplicate `user_sessions` table in `@/Users/zanderbolyanatz/Documents/KTT/Analytic-API/db/schema-postgres.sql` is **deleted** as part of migration.
+  - `GET /me`, `PUT /me`, `PUT /me/preferences`
+  - `GET /internal/verify` — gateway uses this to validate JWTs / revocation
+  - `GET /internal/users/:id` — service-to-service user lookup
 
-### 5.3 `analytics-svc` — Google Analytics (port 5020, internal)
+### 5.3 `CB-Catalog-Service` — Cigar Catalog & Search (port 5020, internal)
 
-- Owns Postgres schema **`analytics`**: `analytics_cache`, `api_usage`.
-- Wraps the `@google-analytics/data` GA4 client. Service account JSON loaded from `/home/<cpaneluser>/secrets/ga4-service-account.json` (mode 600, **outside** the repo).
-- Endpoints (REST, called by gateway resolvers):
-  - `GET /accounts`
-  - `GET /properties?accountId=...`
-  - `GET /views?accountId=...&propertyId=...`
-  - `GET /views` (all views, admin)
-  - `POST /report` (`{viewId, dateRange, options}`)
-  - `GET /realtime/:viewId`
-- **Two-tier cache:**
-  - L1 — Redis, 30s for realtime, 5–15 min for reports.
-  - L2 — Postgres `analytics.analytics_cache` for long-tail and stale-while-revalidate.
-- Cache key: `sha256(propertyId | reportType | dateRange | dimensions | metrics)`.
-- **Cron warmer** (`node-cron`): every 10 min, pre-fetches the top dashboards for active users.
-- **Quota guard:** circuit breaker on GA4 quota errors → serve stale from L2.
+**Status:** 🔲 Planned
 
-### 5.4 `email-svc` — Transactional Email (port 5030, internal)
+- Owns PostgreSQL schema **`cigars`**: `cigars`, `brands`, `manufacturers`, `countries`, `wrappers`, `shapes`, `strengths`, `flavors`, `cigar_flavors`.
+- Home of the **8,717-cigar catalog** imported from the scraper/CSV.
+- Full-text + fuzzy search using Postgres `tsvector` (GIN) and `pg_trgm`.
+- Endpoints: `GET /cigars`, `GET /cigars/:id`, `GET /cigars/search`, plus reference-data routes (`/brands`, `/countries`, `/shapes`, etc.).
+- Internal: `POST /internal/cigars` (scraper writes), `POST /internal/cache/invalidate`, `POST /internal/cigars/:id/rating` (review-svc updates aggregate rating).
+- **Two-tier cache:** Redis L1 (search results, 5–15 min) + Postgres as L2 source of truth.
 
-**Status:** ✅ Scaffolded
+### 5.4 `CB-Humidor-Service` — Collections & Inventory (port 5030, internal)
 
-- Owns Postgres schema **`email`**: `email_logs`, `contact_submissions`.
-- Lifts `@/Users/zanderbolyanatz/Documents/KTT/Analytic-API/services/emailService.js` as-is (Nodemailer + SMTP).
-- Keeps the **multi-tenant routing** pattern (`CONTACT_ROUTES`, `CONTACT_FROM_NAMES` env vars) — that pattern is correct and stays.
-- Endpoints:
-  - `POST /contact` — public contact form submission (rate-limited, site-key verified)
-  - `POST /internal/send` — `{template, to, vars, siteKey}` (internal JWT required)
-- **Queue:** BullMQ `email-queue` on Redis. Jobs enqueued via `/internal/send`; worker processes them. Failures retry with exponential backoff and persist to `email_logs`.
-- Templates live in code (`src/templates/*.ts`), not in callers. Includes: `welcome`, `password-reset`, `report-ready`, `alert`, `contact-admin`, `contact-user-reply`.
-- Implementation: Hono + Nodemailer + BullMQ worker + template registry.
+**Status:** 🔲 Planned
 
-### 5.5 `reports-svc` — Saved Reports & Exports (port 5040, internal)
+- Owns PostgreSQL schema **`humidors`**: `humidors`, `humidor_cigars`, `purchases`, `smoking_history`.
+- Tracks **which cigars a user owns**, purchase history, and smoking/tasting logs — the core "track their cigars" requirement.
+- Endpoints: `GET/POST /humidors`, `GET/PUT/DELETE /humidors/:id`, `GET/POST /humidors/:id/cigars`, `POST /smoking-history`, `GET /humidors/:id/stats`.
+- Calls `catalog-svc` (`/internal/cigars/:id`) to enrich entries with cigar metadata.
 
-- Owns Postgres schema **`reports`**: `reports`, `saved_views`, `report_runs`.
-- Migrates `Report` and `SavedView` models from the dashboard's current Prisma schema.
-- Generates **PDF** (Puppeteer or `@react-pdf/renderer`) and **CSV/XLSX** exports.
-- Exports written to `/home/<cpaneluser>/reports/<userId>/<reportId>.pdf`; access via signed URLs minted by the gateway.
-- **Queue:** BullMQ `reports-queue`. Scheduled runs via `node-cron` enqueue jobs.
-- On `report.ready` → enqueues an `email-svc` notification.
-- Pulls metrics from `analytics-svc`. **Never** talks to GA4 directly.
+### 5.5 `CB-Review-Service` — Reviews & Community (port 5040, internal)
 
-### 5.6 `alerts-svc` — Threshold & Ops Alerts (port 5050, internal)
+**Status:** 🔲 Planned
 
-- Owns Postgres schema **`alerts`**: `alert_rules`, `alert_events`, `alert_channels`.
-- Two classes of alerts:
-  1. **Ops alerts** — service health, error spikes, GA4 quota — sent to KiwiTon team via Gmail SMTP and SMS-via-email gateways. Lifts `@/Users/zanderbolyanatz/Documents/KTT/Analytic-API/services/alertService.js`.
-  2. **User alerts** — customer-defined thresholds (e.g. "tell me when bounce rate > 60%").
-- Cron every 5 min: pulls relevant metrics from `analytics-svc`, evaluates rules, fires events.
-- Delivery channels: email (via `email-svc`), SMS-to-email gateways, future webhooks.
-- Kept **separate from `email-svc`** because credentials, recipients, and threat model are operator-level rather than customer-level.
+- Owns PostgreSQL schema **`reviews`**: `reviews`, `ratings`, `comments`, `follows`, `favorites`.
+- Endpoints for creating reviews/ratings, comments, follows, and favorites.
+- On new rating, recomputes the aggregate and calls `catalog-svc` `/internal/cigars/:id/rating`.
+
+### 5.6 `CB-OCR-Service` — Image Recognition (port 5050, internal)
+
+**Status:** 🔲 Planned
+
+- Owns PostgreSQL schema **`ocr_cache`**: `ocr_results`, `image_metadata`.
+- Extracts band text (OCR), wrapper color, and shape from an uploaded photo, then matches against `catalog-svc`.
+- Backs the OCR scanner in `CB-Frontend` and the future `CB-Mobile` app.
+- Images stored in Cloudflare R2 or cPanel disk (see Open Questions).
+
+### 5.7 `CB-Website_Scrapper` — Data Collection (Python, cron)
+
+**Status:** ✅ Exists
+
+- Python (Selenium + BeautifulSoup) scraper for Cigar Aficionado and Neptune Cigars.
+- **Runs via cron on the cPanel server** (e.g. nightly), writing into the `cigars` schema in PostgreSQL.
+- After a run, calls `catalog-svc` `/internal/cache/invalidate` to refresh search caches.
+- Not a long-running service — a scheduled batch job.
 
 ---
 
-## 6. Data Layer (PostgreSQL only)
+## 6. Data Layer (PostgreSQL)
 
 ### 6.1 Single Database, Schema per Service
 
-- **One Postgres instance** on the WHM/cPanel host.
-- **Database name**: `kiwiton_dashboard` (production)
-- **Database user**: `kiwiton_bolyanatz`
-- **Schema per service**:
+- **One PostgreSQL instance** on the WHM/cPanel host.
+- **Database name:** `cigar_butler`
+- **Schema per service:**
 
 | Schema | Owner service | Tables |
 |---|---|---|
-| `auth` | `auth-svc` | `users`, `sessions`, `oauth_tokens`, `password_resets` |
-| `analytics` | `analytics-svc` | `analytics_cache`, `api_usage` |
-| `email` | `email-svc` | `email_logs`, `contact_submissions` |
-| `reports` | `reports-svc` | `reports`, `saved_views`, `report_runs` |
-| `alerts` | `alerts-svc` | `alert_rules`, `alert_events`, `alert_channels` |
+| `auth` | `CB-Auth-Service` | `users`, `sessions`, `oauth_tokens`, `password_resets`, `user_profiles`, `user_preferences` |
+| `cigars` | `CB-Catalog-Service` | `cigars`, `brands`, `manufacturers`, `countries`, `wrappers`, `shapes`, `strengths`, `flavors`, `cigar_flavors` |
+| `humidors` | `CB-Humidor-Service` | `humidors`, `humidor_cigars`, `purchases`, `smoking_history` |
+| `reviews` | `CB-Review-Service` | `reviews`, `ratings`, `comments`, `follows`, `favorites` |
+| `ocr_cache` | `CB-OCR-Service` | `ocr_results`, `image_metadata` |
 
-### 6.2 Per-Service Postgres Roles
+### 6.2 Per-Service PostgreSQL Roles
 
 Each service connects with its own role that has privileges only on its own schema:
 
 ```sql
--- Connect as kiwiton_bolyanatz (superuser for this database)
-CREATE ROLE auth_svc      LOGIN PASSWORD '...';
-GRANT USAGE   ON SCHEMA auth      TO auth_svc;
-GRANT ALL     ON ALL TABLES IN SCHEMA auth TO auth_svc;
+CREATE ROLE catalog_svc LOGIN PASSWORD '...';
+GRANT USAGE ON SCHEMA cigars TO catalog_svc;
+GRANT ALL   ON ALL TABLES IN SCHEMA cigars TO catalog_svc;
 -- repeat per service/schema
 ```
 
-This prevents accidental cross-service writes even though they share an instance.
-
-**Connection strings:**
-```bash
-# Gateway (read-only access to auth schema for JWT verification)
-DATABASE_URL="postgresql://gateway_svc:***@localhost:6432/kiwiton_dashboard?schema=auth"
-
-# Auth Service (full access to auth schema)
-DATABASE_URL="postgresql://auth_svc:***@localhost:6432/kiwiton_dashboard?schema=auth"
-
-# Analytics Service (full access to analytics schema)
-DATABASE_URL="postgresql://analytics_svc:***@localhost:6432/kiwiton_dashboard?schema=analytics"
-
-# Email Service (full access to email schema)
-DATABASE_URL="postgresql://email_svc:***@localhost:6432/kiwiton_dashboard?schema=email"
-
-# Reports Service (full access to reports schema)
-DATABASE_URL="postgresql://reports_svc:***@localhost:6432/kiwiton_dashboard?schema=reports"
-
-# Alerts Service (full access to alerts schema)
-DATABASE_URL="postgresql://alerts_svc:***@localhost:6432/kiwiton_dashboard?schema=alerts"
-```
+The scraper writes through the `catalog_svc` role (or a dedicated `scraper` role with INSERT/UPDATE on `cigars`). This prevents accidental cross-service writes even though everything shares one instance.
 
 ### 6.3 Prisma Multi-Schema
 
-Single `KTT-DB-Migrations/schema.prisma`:
+A single `CB-DB/prisma/schema.prisma`:
 
 ```prisma
 generator client {
@@ -296,56 +264,45 @@ generator client {
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
-  schemas  = ["auth", "analytics", "email", "reports", "alerts"]
+  schemas  = ["auth", "cigars", "humidors", "reviews", "ocr_cache"]
 }
 
-model User {
-  id        String   @id @default(cuid())
-  email     String   @unique
+model Cigar {
+  id     String  @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  name   String
+  brand  String?
+  rating Decimal? @db.Decimal(5, 2)
   // ...
-  @@map("users")
-  @@schema("auth")
+  @@map("cigars")
+  @@schema("cigars")
 }
-
-model AnalyticsCache {
-  id        String   @id @default(cuid())
-  key       String   @unique
-  data      Json
-  expiresAt DateTime
-  @@map("analytics_cache")
-  @@schema("analytics")
-}
-// ...
 ```
 
 ### 6.4 Migrations
 
-- `prisma migrate deploy` runs from `KTT-DB-Migrations` via a manual GitHub Actions workflow only.
+- `prisma migrate deploy` runs from `CB-DB` via a manual GitHub Actions workflow only.
 - **No service runs migrations at boot.**
-- Migration history committed to `KTT-DB-Migrations/migrations/`.
-- The hand-written SQL in `KTT-Analytics-Service/db/schema-postgres.sql` and `KTT-Analytics-Service/db/schema.sql` is **deleted** once Prisma is the source of truth.
+- Migration history is committed to `CB-DB/prisma/migrations/`.
+- The MySQL schema and one-off SQL in `CB-DB` are retired once Prisma/PostgreSQL is the source of truth.
 
 ### 6.5 Connection Pooling
 
 - **PgBouncer** on `127.0.0.1:6432` in transaction mode.
-- All services connect through PgBouncer, not directly to Postgres.
-- Keeps total Postgres connections sane across 6 PM2 processes.
+- All services connect through PgBouncer, not directly to PostgreSQL — keeps total connections sane across the PM2 processes.
 
 ### 6.6 Backups
 
-- cPanel nightly Postgres dump (built-in).
-- Weekly `pg_dump --format=custom` shipped to off-box storage (Cloudflare R2 or S3).
+- cPanel nightly PostgreSQL dump (built-in).
+- Weekly `pg_dump --format=custom` shipped off-box (Cloudflare R2 or S3).
 - Restore drill quarterly.
 
-### 6.7 Caching & Queues (Redis)
+### 6.7 Caching, Rate-Limiting & Queues (Redis)
 
-- **One Redis instance** on the WHM box, `127.0.0.1:6379`.
-- Logical separation by key prefix and BullMQ queue name:
-  - `cache:analytics:*` — GA4 response cache.
+- **One Redis instance** on the cPanel box, `127.0.0.1:6379`.
+- Logical separation by key prefix:
+  - `cache:cigars:*` — catalog search/result cache.
   - `rl:*` — rate limiter buckets.
-  - `bull:email-queue:*` — email job queue.
-  - `bull:reports-queue:*` — report generation queue.
-  - `bull:alerts-queue:*` — alert evaluation queue.
+  - `bull:ocr-queue:*` — OCR processing jobs (if async).
 
 ---
 
@@ -353,168 +310,150 @@ model AnalyticsCache {
 
 ### 7.1 Authentication
 
-- **End-user JWTs** issued by `auth-svc`, RS256, 15-min access + 30-day refresh, stored in HTTP-only secure cookies on the dashboard.
-- **Service-to-service JWTs** signed by the gateway, HS256, 60-second TTL, claims `{svc, aud, exp}`. Verified by every internal service. Shared `INTERNAL_JWT_SECRET` rotated quarterly.
+- **End-user JWTs** issued by `auth-svc`, RS256, 15-min access + 30-day refresh, stored in HTTP-only secure cookies (web) / secure storage (mobile).
+- **Service-to-service JWTs** signed by the gateway, HS256, 60s TTL, claims `{svc, aud, exp}`, verified by every internal service. Shared `INTERNAL_JWT_SECRET` rotated quarterly.
 - **No service trusts the network.** Even on localhost, every internal request must carry an internal JWT.
 
 ### 7.2 Authorization
 
-- Roles: `USER`, `ADMIN`, `SUPER_ADMIN` (already defined in `@/Users/zanderbolyanatz/Documents/KTT/Kiwiton User Dashboard/prisma/schema.prisma`).
-- `web-admin` requires `ADMIN` or `SUPER_ADMIN`.
+- Roles: `USER`, `ADMIN`, `SUPER_ADMIN`.
 - Per-route role checks live in each service, not just the gateway.
 
 ### 7.3 CORS
 
-- Allowed origins (gateway only):
-  - `https://kiwiton-tech.com`
-  - `https://dashboard.kiwiton-tech.com`
-  - `https://admin.kiwiton-tech.com`
-- Internal services do not set permissive CORS — they reject browser origins entirely.
+- Allowed origins (gateway only): `https://cigarbutler.com` (and the mobile app origin if applicable).
+- Internal services reject browser origins entirely.
 
 ### 7.4 Rate Limiting
 
 - Centralized at the gateway, backed by Redis.
-- Default: 100 req/min per IP for unauth, 600 req/min per user for auth.
-- Stricter buckets on `/login`, `/register`, `/password/reset` (5 req/min per IP).
+- Default: 100 req/min per IP (unauth), 600 req/min per user (auth).
+- Stricter buckets on `/register`, `/login`, `/password/reset` (5 req/min per IP).
 
 ### 7.5 Observability
 
-- **Logs:** structured JSON via Pino. PM2 log rotation. Optional shipping to a log aggregator (Better Stack, Loki) later.
-- **Tracing:** request-id (`x-request-id`) injected at the gateway, propagated through every internal hop.
-- **Metrics:** each service exposes `/metrics` (Prometheus format) — scraped by a single Prometheus on the box (later phase).
-- **Health:** gateway aggregates `/health` from each service into a single `/health` response.
+- **Logs:** structured JSON via Pino; PM2 log rotation.
+- **Tracing:** `x-request-id` injected at the gateway, propagated through every internal hop.
+- **Health:** gateway aggregates each service's `/health` into a single response.
 
 ### 7.6 Secrets Management
 
-- Secrets live in `/home/<cpaneluser>/env/<service>.env`, mode 600.
-- **Never committed.** `.gitignore` enforces this.
-- Service account JSON for GA4: `/home/<cpaneluser>/secrets/ga4-service-account.json`, mode 600.
-- The currently committed `KTT-Analytics-Service/ga4-service-account.json` must be **rotated and scrubbed from git history** as a Day 1 task.
+- Secrets live in `/home/<cpaneluser>/env/<service>.env`, mode 600. **Never committed.**
+- JWT signing keys and DB passwords are set per service; CI-time secrets via `gh secret set`.
 
 ### 7.7 Error Handling
 
-- Shared error classes in `KTT-Contracts/src/errors.ts`: `BadRequestError`, `UnauthorizedError`, `ForbiddenError`, `NotFoundError`, `ConflictError`, `RateLimitError`, `UpstreamError`, `InternalError`.
-- Every service maps these to consistent HTTP status codes via a Hono middleware.
-- Gateway translates internal errors to GraphQL errors with stable codes.
+- Shared error classes in `CB-Contracts`: `BadRequestError`, `UnauthorizedError`, `ForbiddenError`, `NotFoundError`, `ConflictError`, `RateLimitError`, `UpstreamError`, `InternalError`.
+- Each service maps these to consistent HTTP status codes via a Hono middleware; the gateway translates internal errors into stable GraphQL/REST error codes.
 
 ---
 
 ## 8. Deployment
 
-### 8.1 Frontends — Cloudflare Pages
+### 8.1 Frontend — Cloudflare Pages
 
-- One Cloudflare Pages project per app (`KTT-Public-Web`, `KTT-Dashboard-Web`, `KTT-Admin-Web`).
-- Pages connects directly to each repo and builds on push to `main`.
-- Each Pages project has its own `NEXT_PUBLIC_*` env vars and custom domain.
-- The only backend URL the frontends know is `NEXT_PUBLIC_API_URL=https://api.kiwiton-tech.com`.
+- `CB-Frontend` is a Cloudflare Pages project connected to the repo; builds on push to `main`.
+- Its only backend URL is `NEXT_PUBLIC_API_URL=https://api.cigarbutler.com`.
 
-### 8.2 Backends — WHM/cPanel pull via `KTT-Deploy-Bot`
+### 8.2 Backend + Database — WHM/cPanel
 
-Deployments are **pulled by cPanel**, not pushed by GitHub Actions. The shared cPanel host blocks inbound SSH, so the standard `rsync`-from-CI pattern doesn't work. Instead:
-
-1. A GitHub App (`KTT-Deploy-Bot`) is installed on the org with `contents:read` on every `KTT-*` repo.
-2. A helper script on the cPanel box mints a short-lived installation token from the App's private key.
-3. `git pull` runs on the cPanel box using that token over HTTPS.
-4. PM2 reloads the affected service.
-
-Full setup is in [`docs/CPANEL_DEPLOYMENT.md`](./CPANEL_DEPLOYMENT.md).
+- PostgreSQL, PgBouncer, Redis, Node 20, and PM2 all run on the cPanel host.
+- Deployments are **pulled by cPanel** (the shared host blocks inbound SSH):
+  1. A GitHub App (`CB-Deploy-Bot`) with `contents:read` on the `CB-*` repos.
+  2. A helper script on the box mints a short-lived installation token.
+  3. `git pull` runs on the box over HTTPS; PM2 reloads the affected service.
 
 Layout on the cPanel host:
 
 ```
-/home/kiwiton/
-├─ apps/                          # one directory per service repo
-│  ├─ KTT-Gateway/
-│  ├─ KTT-Auth-Service/
-│  ├─ KTT-Analytics-Service/
-│  ├─ KTT-Email-Service/
-│  ├─ KTT-Reports-Service/
-│  ├─ KTT-Alerts-Service/
-│  └─ ecosystem.config.js         # PM2 process map (lives outside the repos)
-├─ env/                           # mode 600, never in git
+/home/cigarbutler/
+├─ apps/
+│  ├─ CB-Gateway/
+│  ├─ CB-Auth-Service/
+│  ├─ CB-Catalog-Service/
+│  ├─ CB-Humidor-Service/
+│  ├─ CB-Review-Service/
+│  ├─ CB-OCR-Service/
+│  ├─ CB-Website_Scrapper/      # invoked by cron, not PM2
+│  └─ ecosystem.config.js       # PM2 process map
+├─ env/                         # mode 600, never in git
 │  ├─ gateway.env
 │  ├─ auth.env
 │  └─ ...
-├─ secrets/
-│  └─ ga4-service-account.json   # mode 600
 └─ bin/
-   ├─ ktt-token.sh                # mints an installation token
-   └─ ktt-deploy.sh                # pulls one repo + reloads its PM2 process
+   ├─ cb-token.sh               # mints an installation token
+   └─ cb-deploy.sh              # pulls one repo + reloads its PM2 process
 ```
 
-- Apache/LiteSpeed reverse-proxies `api.kiwiton-tech.com` → `127.0.0.1:5001` only.
-- All other ports firewalled to localhost (CSF / iptables).
-- TLS handled by AutoSSL at the cPanel level.
+- Apache/LiteSpeed reverse-proxies `api.cigarbutler.com` → `127.0.0.1:5001` only.
+- All other ports firewalled to localhost (CSF / iptables). TLS via AutoSSL.
+- The scraper is scheduled with cPanel **cron** (e.g. nightly).
 
 ### 8.3 CI — Reusable Workflows
 
 GitHub Actions runs **lint + test + build only**. Deploys are not in CI.
-
-Every service repo includes a single `.github/workflows/ci.yml` that consumes the shared workflow from `KTT-.github`:
 
 ```yaml
 name: CI
 on: [push, pull_request]
 jobs:
   ci:
-    uses: KiwiTon-Tech/KTT-.github/.github/workflows/node-cpanel.yml@main
+    uses: Zanderesque/CB-.github/.github/workflows/node-cpanel.yml@main
     with:
-      app_path: /home/kiwiton/apps/KTT-Auth-Service
       node_version: "20"
       run_tests: true
     secrets: inherit
 ```
 
-- The reusable workflow lives in [`KTT-.github/.github/workflows/node-cpanel.yml`](../.github/workflows/node-cpanel.yml).
-- `KTT-.github` must be **public** so private service repos can consume it on the Free plan.
-- CI-time secrets are set per repo with `gh secret set`. Runtime secrets live only in `/home/kiwiton/env/*.env` on the cPanel box, never in GitHub.
+- `CB-.github` must be **public** so private service repos can consume the reusable workflow on the Free plan.
 
 ### 8.4 Database Migrations
 
-- `KTT-DB-Migrations` is the only repo that owns the Prisma schema.
-- A separate manual workflow (`gh workflow run`) on that repo runs `prisma migrate deploy` against staging or production.
+- `CB-DB` is the only repo that owns the Prisma schema.
+- A manual workflow runs `prisma migrate deploy` against staging or production.
 - Service deploys assume the schema is already in the right state. **Never** auto-migrate from a service's startup.
 
 ### 8.5 Release Order for a Schema-Affecting Change
 
-1. PR `KTT-Contracts` (if API surface changes), version-bump, publish.
-2. PR `KTT-DB-Migrations` with the new migration. Merge and run the migration workflow against staging, verify, then production.
-3. PR each affected service to consume the new contracts version. Merge and pull each onto cPanel (lowest-level service first: `KTT-Auth-Service`, then `KTT-Gateway` last).
-4. PR each affected app. Merge — Cloudflare Pages deploys automatically.
+1. PR `CB-Contracts` (if API surface changes), version-bump, publish.
+2. PR `CB-DB` with the new migration. Run the migration workflow against staging, verify, then production.
+3. PR each affected service to consume the new contracts version, lowest-level first (`CB-Auth-Service`/`CB-Catalog-Service`), then `CB-Gateway` last.
+4. PR the frontend. Cloudflare Pages deploys automatically.
 
 ---
 
 ## 9. Migration Plan (from current state)
 
-Ordered lowest-risk → highest-risk. Each step is independently shippable. Folder names below refer to the local working directory layout under `/Users/zanderbolyanatz/Documents/KTT/`, where each folder is a separate git repo destined for the `KiwiTon-Tech` org.
+Ordered lowest-risk → highest-risk. Each step is independently shippable. The current working tree lives under `/Users/zanderbolyanatz/Documents/Cigar Butler/`, where each folder is a separate git repo on `github.com/Zanderesque`.
 
 | # | Step | Status | Why | Risk |
 |---|---|---|---|---|
-| 1 | **Rotate the leaked GA4 service account key** in `KTT-Analytics-Service/ga4-service-account.json`, scrub from git history, move outside the repo | 🔲 Pending | Security | Low |
-| 2 | **Pick one server entrypoint** in `KTT-Analytics-Service/api/`. Keep `server-hono.js`, delete `server.js` and `server-cloudflare.js` | 🔲 Pending | Reduce duplication | Low |
-| 3 | **Push all repos to GitHub** under `KiwiTon-Tech` org (`KTT-.github`, `KTT-Public-Web`, `KTT-Dashboard-Web`, `KTT-Admin-Web`, `KTT-Analytics-Service`, `KTT-Email-Service`, `KTT-Gateway`) | ✅ Done | Foundation | Low |
-| 4 | **Set up `KTT-Deploy-Bot` GitHub App + cPanel host** per `CPANEL_DEPLOYMENT.md` | 🔲 Pending | Foundation | Low |
-| 5 | **Create `KTT-DB-Migrations`** with unified Prisma multi-schema. Migrate the dashboard's existing schema in. Delete `KTT-Analytics-Service/db/*.sql` | 🔲 Pending | Single source of truth | Medium |
-| 6 | **De-duplicate `users` / `user_sessions`** between the two old schemas. One-time data migration script | 🔲 Pending | Correctness | Medium |
-| 7 | **Create `KTT-Contracts`** with zod schemas, error classes, JWT helpers. Publish to GitHub Packages | 🔲 Pending | Shared types | Low |
-| 8 | **Wire up local dependency linking** (`npm link` or `pnpm link`) between `KTT-Contracts` ↔ `KTT-DB-Migrations` ↔ services for local development | 🔲 Pending | Developer experience | Low |
-| 9 | **Scaffold `KTT-Email-Service`** — Hono + Nodemailer + BullMQ + templates | ✅ Done | Smallest, isolated | Low |
-| 10 | **Scaffold `KTT-Gateway`** — Hono + proxy + rate limiting + JWT handling | ✅ Done | Public ingress | Medium |
-| 11 | **Scaffold `KTT-Auth-Service`** — user registration, login, JWT issuance, JWKS endpoint | 🔲 Pending | Biggest correctness risk | High |
-| 12 | **Drop Sequelize** in `KTT-Analytics-Service`. Switch to the Prisma client from `KTT-DB-Migrations`. Remove `sequelize`, `pg-hstore` from `package.json` | 🔲 Pending | Reduce duplication | Medium |
-| 13 | **Trim `KTT-Analytics-Service`** to GA4 + caching only. Add Redis L1 cache | 🔲 Pending | Performance win | Medium |
-| 14 | **Scaffold `KTT-Reports-Service`** — saved reports, PDF/CSV exports, BullMQ queue | 🔲 Pending | Feature work | Medium |
-| 15 | **Scaffold `KTT-Alerts-Service`** — threshold monitoring, ops alerts, delivery channels | 🔲 Pending | Feature work | Medium |
-| 16 | **Build out `KTT-Admin-Web`** on top of the now-stable internal APIs | 🔲 Pending | New surface | Low |
+| 1 | **Push all repos to GitHub** (`CB-.github`, `CB-Frontend`, `CB-Gateway`, `CB-DB`, `CB-Website_Scrapper`) | ✅ Done | Foundation | Low |
+| 2 | **Provision the cPanel box:** PostgreSQL + PgBouncer + Redis + Node 20 + PM2 | 🔲 Pending | Target runtime | Medium |
+| 3 | **Convert `CB-DB` to Prisma multi-schema for PostgreSQL**; port the MySQL schema | 🔲 Pending | Single source of truth | Medium |
+| 4 | **Import the 8,717-cigar catalog** from MySQL/CSV into the Postgres `cigars` schema | 🔲 Pending | Preserve data | Medium |
+| 5 | **Create `CB-Contracts`** (zod schemas, JWT helpers, error classes, types); publish | 🔲 Pending | Shared types | Low |
+| 6 | **Set up `CB-Deploy-Bot` GitHub App + cPanel pull-deploy** | 🔲 Pending | Foundation | Low |
+| 7 | **Re-home `CB-Gateway`** from Cloudflare Workers → cPanel (Hono + PM2, port 5001); Apache proxy `api.cigarbutler.com` | 🔲 Pending | Public ingress on target | High |
+| 8 | **Scaffold `CB-Auth-Service`** — registration, login, JWT issuance, preferences | 🔲 Pending | Accounts + biggest correctness risk | High |
+| 9 | **Scaffold `CB-Catalog-Service`** — search/filter over Postgres (tsvector + pg_trgm) | 🔲 Pending | Core read path | Medium |
+| 10 | **Point `CB-Website_Scrapper` at Postgres** and schedule it via cPanel cron | 🔲 Pending | Keep catalog fresh | Medium |
+| 11 | **Scaffold `CB-Humidor-Service`** — humidors, owned cigars, smoking history | 🔲 Pending | "Track their cigars" | Medium |
+| 12 | **Scaffold `CB-Review-Service`** — reviews, ratings, comments, favorites | 🔲 Pending | Community | Medium |
+| 13 | **Scaffold `CB-OCR-Service`** — band/shape/color recognition + catalog match | 🔲 Pending | OCR backend | Medium |
+| 14 | **Build `CB-Mobile`** OCR app on the now-stable gateway APIs | 🔲 Pending | New surface | Medium |
+| 15 | **Decommission MySQL** once Postgres is validated; keep a backup 30 days | 🔲 Pending | Cleanup | Medium |
 
 ---
 
 ## 10. Open Questions
 
-1. Which **PDF engine** for `reports-svc` — Puppeteer (heavier, pixel-perfect) or `@react-pdf/renderer` (lighter, declarative)?
-2. Do we need a **billing service** in v1, or is that v2?
-3. Webhook delivery for user alerts — v1 or v2?
-4. Where do customer-uploaded assets live? R2 or local disk on the WHM box?
+1. **Service-to-service comms (decided):** REST-over-HTTPS on localhost with 60s internal JWTs. (Cloudflare Service Bindings don't apply since the API is on cPanel.)
+2. **OCR app framework** for `CB-Mobile` — React Native/Expo, Flutter, or a PWA wrapper? On-device OCR vs. upload-and-process server-side?
+3. **Image storage** for OCR uploads — Cloudflare R2 (off-box, signed URLs) or cPanel local disk?
+4. **PgBouncer mode** with Prisma — transaction mode (recommended) plus `pgbouncer=true` in the connection string; confirm no use of session-level features.
+5. **Custom domain** — register `cigarbutler.com` / `api.cigarbutler.com` and point Apache + Cloudflare accordingly (currently `*.workers.dev`).
+6. **Move to a GitHub org** (`Cigar-Butler`) — when, and update all remotes + reusable-workflow references.
 
 ---
 
@@ -522,9 +461,10 @@ Ordered lowest-risk → highest-risk. Each step is independently shippable. Fold
 
 - **Gateway** — the single public-facing service; everything ingresses through it.
 - **Internal JWT** — short-lived service-to-service token, distinct from end-user JWTs.
-- **Schema (Postgres)** — namespace within a database; each service owns one.
-- **PgBouncer** — connection pooler in front of Postgres.
-- **BullMQ** — Redis-backed job queue used for async work.
+- **Schema (PostgreSQL)** — namespace within a database; each service owns one.
+- **PgBouncer** — connection pooler in front of PostgreSQL.
+- **Humidor** — a user's personal cigar collection/inventory.
+- **OCR** — optical character recognition used to identify a cigar from a photo of its band.
 
 ---
 
