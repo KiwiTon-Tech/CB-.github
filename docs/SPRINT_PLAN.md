@@ -6,6 +6,8 @@
 **Audience:** Backend/full-stack developer
 **Companion doc:** [`ARCHITECTURE.md`](./ARCHITECTURE.md)
 
+> **Historical plan.** This is the June 2026 plan. Production ended up on a Cloudflare Worker Gateway with token-protected `*-api.mycigarbutler.com` services, PostgreSQL on 5432 and no PM2, PgBouncer or Redis. [`ARCHITECTURE.md`](./ARCHITECTURE.md) describes what runs today and wins where the two differ.
+
 This document turns the migration plan in `ARCHITECTURE.md` §9 into executable sprints. It assumes **one developer working ~2-week sprints**. Adjust scope per sprint to your actual velocity — the **dependency order matters more than the calendar**.
 
 ---
