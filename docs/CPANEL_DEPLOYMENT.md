@@ -47,10 +47,12 @@ curl -s https://auth-api.mycigarbutler.com/health
 First-time setup of a new service:
 
 1. Add an `A` record `<name>-api` → the host IP in Cloudflare, **DNS only**.
-2. Create the subdomain: `uapi SubDomain addsubdomain domain=<name>-api rootdomain=mycigarbutler.com dir=<name>-api.mycigarbutler.com`.
-3. Register the app: `cloudlinux-selector create --json --interpreter nodejs --app-root apps/<Repo> --domain <name>-api.mycigarbutler.com --app-uri / --version 20 --app-mode production --startup-file dist/index.js`.
-4. Run AutoSSL for the account so the subdomain gets a certificate.
-5. Add `<NAME>_SERVICE_URL` to `CB-Gateway/wrangler.toml` and the matching `<NAME>_INTERNAL_TOKEN` Worker secret.
+2. Create the subdomain: `uapi SubDomain addsubdomain domain=<name>-api rootdomain=mycigarbutler.com dir=<name>-api.mycigarbutler.com`. cPanel puts its docroot at `public_html/<name>-api.mycigarbutler.com`.
+3. Clone and **build first** (`npm ci && npm run build`). If `dist/index.js` is missing when the app is created, cPanel writes a CommonJS hello-world there that crashes under `"type": "module"`.
+4. Register the app in cPanel → **Setup Node.js App → Create Application**: app root `apps/<Repo>`, URL `<name>-api.mycigarbutler.com` with an empty path, startup file `dist/index.js`, mode Production. (`cloudlinux-selector create` from the CLI returned "Invalid parameter" here.) The "404 Not Found … content type" error after module install is harmless: the app answers JSON at `/`.
+5. Prepend `RewriteEngine Off` to the docroot's `.htaccess`, above the CloudLinux block. Without it the main site's rewrites in `public_html/.htaccess` loop and every request returns Apache 500 ("exceeded the limit of 10 internal redirects").
+6. Run AutoSSL for the account so the subdomain gets a certificate, then check `https://<name>-api.mycigarbutler.com/health`.
+7. Set the Worker secrets `<NAME>_SERVICE_URL` and `<NAME>_INTERNAL_TOKEN` (`wrangler secret put … --env production`). Keep the URL a secret, not a `wrangler.toml` var: a name can't be both.
 
 ## 3. Catalog (systemd)
 
